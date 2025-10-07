@@ -1,0 +1,617 @@
+---
+title: "Example2"
+author: "Shawn Xiao"
+date: "2025-03-10"
+output: html_document
+---
+---
+title: "Project Shawn Revised"
+author: "Shawn Xiao"
+date: "2025-02-25"
+output:
+  pdf_document: default
+  html_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(ggplot2)
+library(tidyr)
+library(readr)
+library(viridis) # For the viridis color palette
+library(scales)  # For additional color scale options
+library(visdat)  # For missing value
+library(mgcv)
+library(tseries)
+library(xtable)
+library(lmtest)
+library(dplyr)
+library(zoo)
+library(dLagM)
+library(sandwich)
+library(quantmod)
+library(broom) #for easier access to cofficient
+library(forecast) #ARIMA Forecast if needed
+library(lubridate)
+library(naniar)
+library(rugarch)
+```
+
+Pulling data, data processing
+```{r}
+main.path = getwd()
+main.data.path = paste0(main.path,"/277BProjectData")
+sector_map <- list(
+  "Finance" = c("WELL","BRK-A","AON","BAC","BLK","GS"),
+  "Energy Minerals" = c("CVX","COP"),
+  "Electronic Technology" = c("AMD","QCOM","CSCO","AAPL"),
+  "Distribution Services" = c("POOL","CAH","GWW"),
+  "Consumer Services" = c("MCD","DIS","ABNB","SBUX"),
+  "Consumer Non Durables" = c("PG","NKE","EL"),
+  "Consumer Durables" = c("WHR","GM","ROKU"),
+  "Communications" = c("VZ","TMUS","T"),
+  "Commercial Services" = c("SPGI","PYPL","V","CPAY","ADT","BAH")
+  )
+
+all_symbols <- unlist(sector_map)
+
+#downloading additional stock data from yahoo finance
+
+get_stock_data <- function(symbol) {
+  tryCatch({
+    stock_data <- getSymbols(symbol, src = "yahoo", auto.assign = FALSE)
+    stock_df <- data.frame(Date = index(stock_data), coredata(stock_data))
+    colnames(stock_df) = c("Date", "Open", "High", "Low", "Close", "Volume", "Adjusted")
+    stock_df$Stock <- symbol
+    return(stock_df)
+  }, error = function(e) {
+    message(paste("Error downloading data for:", symbol))
+    return(NULL)
+  })
+}
+
+#stock_data_list <- lapply(all_symbols, get_stock_data)
+
+
+#combined_df <- bind_rows(stock_data_list)
+
+#sector assignment
+assign_sector <- function(df, stock_column = "Stock") {
+  df$Sector <- sapply(df[[stock_column]], function(stock) {
+    sector <- names(Filter(function(x) stock %in% x, sector_map))
+    ifelse(length(sector) > 0, sector, "Unknown")  # Assign "Unknown" if not found
+  })
+  return(df)
+}
+
+#assign_sector(combined_df)
+
+#combined_df
+
+#write.csv(combined_df, "Yahoo-2007-05-29")
+```
+
+```{r}
+combined_df <- read.csv("Yahoo-2007-05-29")
+combined_df <- combined_df[,c(2:length(colnames(combined_df)))]
+combined_df$Date = as.Date(combined_df$Date)
+
+combined_df$Stock <- as.factor(combined_df$Stock)
+
+# Grouped visualization of missingness by Stock
+gg_miss_fct(combined_df, fct = Stock) +
+  ggtitle("Missing Data by Stock") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+```
+
+1. Calculate Stock Return, using log return since they are additive across time, etc
+Using Close price
+```{r}
+stock_prices = data.frame("Date" = combined_df$Date, "Stock" = combined_df$Stock, "Close_price" = combined_df$Close)
+
+stock_returns <- stock_prices %>%
+  group_by(Stock) %>%
+  mutate(Return = log(Close_price / lag(Close_price))) %>%
+  ungroup()
+
+#vis_miss(stock_returns)
+
+combined_df = combined_df %>%
+  group_by(Stock) %>%
+  mutate(Stock_Return = log(Close/ lag(Close))) %>%
+  ungroup()
+
+```
+2. Pulling Risk Free Rate taken from U.S. Treasury Bills (3-Month T-Bill).
+```{r}
+risk.free.rate.path = paste0(main.path,"/DTB3.csv")
+Rate_og = read.csv(risk.free.rate.path)
+rf = data.frame("Date" = as.Date(Rate_og$observation_date),"rf" = Rate_og$DTB3)
+rf$rf=na.locf(rf$rf) #Carry last observation for missing Market Rate
+
+min_date <- min(combined_df$Date)
+max_date <- max(combined_df$Date)
+
+filtered.rf <- rf %>% 
+  filter(Date >= min_date & Date <= max_date)
+```
+
+3. Market Return Rm - using S&P 500 Returns
+
+```{r,include=FALSE}
+
+mkt.data.path = paste0(main.path, "/SP500data.csv")
+mkt.data = read.csv(mkt.data.path)
+
+mkt.data$Price = as.numeric(gsub(",", "", mkt.data$Price))
+mkt.data$Date = mdy(mkt.data$Date)
+
+vis_miss(mkt.data)
+mkt.data$mkt.rf = log(mkt.data$Price/lag(mkt.data$Price))
+
+filtered.mkt.rf<- mkt.data %>% 
+  filter(Date >= min_date & Date <= max_date)
+
+
+```
+
+```{r}
+return_rf_mkrf_data <- merge(stock_returns, filtered.rf, by = "Date")
+return_rf_mkrf_data <- merge(return_rf_mkrf_data, filtered.mkt.rf[,c("Date","mkt.rf")], by = "Date")
+```
+
+
+4. Adding template FF Five factor Model Parameters
+```{r}
+FF5P.path = paste0(main.path, "/FF5MD.csv")
+FF5P = read.csv(FF5P.path)
+
+FF5P$Date = as.Date(ymd(FF5P$Date))
+FF5P$Mkt.RF = FF5P$Mkt.RF/100
+#Merge Stock data with relative parameter
+min_date <- min(combined_df$Date)
+max_date <- max(combined_df$Date)
+
+FF5P = FF5P %>% filter(Date >= min_date & Date <= max_date)
+
+combined_df = merge(combined_df,FF5P, by = "Date")
+
+
+```
+
+5.Model Application
+#Subsituting my own RF and MktRF?
+#Mkt_RF not in pecent
+
+```{r}
+combined_df <- combined_df %>% mutate(Excess_Return = Stock_Return - RF)
+
+#???
+ff5_formula <- Excess_Return ~ Mkt.RF + SMB + HML + RMW + CMA
+
+ff5_results <- combined_df %>%
+  group_by(Stock) %>%
+  do(model = lm(ff5_formula, data = .)) %>%
+  mutate(
+    coefficients = list(tidy(model)),  # Extract coefficients
+    adj_r2 = summary(model)$adj.r.squared,  # Adjusted R^2
+    residuals = list(residuals(model))  # Store residuals
+  )
+
+ff5_results
+
+ff5_coefficients <- ff5_results %>%
+  unnest(coefficients) %>%
+  select(Stock, term, estimate, p.value)
+
+mean(ff5_results$adj_r2)
+```
+Comparison Test
+```{r}
+library(car)
+vif(lm(Excess_Return ~ Mkt.RF + SMB + HML + RMW + CMA, data = combined_df))
+
+capm_results <- combined_df %>%
+  group_by(Stock) %>%
+  summarise(model = list(lm(Excess_Return ~ Mkt.RF, data = cur_data())),
+            adj_r2 = map_dbl(model, ~ summary(.x)$adj.r.squared))
+
+ff3_results <- combined_df %>%
+  group_by(Stock) %>%
+  summarise(model = list(lm(Excess_Return ~ Mkt.RF + SMB + HML, data = cur_data())),
+            adj_r2 = map_dbl(model, ~ summary(.x)$adj.r.squared))
+
+compare_r2 <- ff5_results %>%
+  select(Stock, adj_r2) %>%
+  rename(FF5_adj_r2 = adj_r2) %>%
+  left_join(capm_results %>% select(Stock, adj_r2) %>% rename(CAPM_adj_r2 = adj_r2), by = "Stock") %>%
+  left_join(ff3_results %>% select(Stock, adj_r2) %>% rename(FF3_adj_r2 = adj_r2), by = "Stock")
+
+print(compare_r2)
+```
+
+6.Testing for residuals, heteroskedasticity, stationary
+Breusch-Pagan Test and Newey-West SE
+```{r}
+ff5_results <- ff5_results %>%
+  rowwise() %>%
+  mutate(bp_p_value = list(bptest(model)$p.value)) %>%
+  ungroup()
+
+ff5_results <- ff5_results %>%
+  mutate(
+    newey_west_se = map2(model, bp_p_value, 
+                          ~ ifelse(.y < 0.05, sqrt(diag(NeweyWest(.x))), NA))
+  )
+
+# Extract test results into a readable format
+final_results <- ff5_results %>%
+  select(Stock, adj_r2, bp_p_value, newey_west_se) %>%
+  unnest(cols = c(bp_p_value,newey_west_se))
+
+# Print the final results
+print(final_results)
+```
+#Maybe add NW SE as a factor?
+
+ADF Testing
+```{r}
+ff5_results <- ff5_results %>%
+  mutate(adf_test = map(residuals, ~ adf.test(.x)$p.value))
+
+# Check stationarity results
+adf_results <- ff5_results %>%
+  select(Stock, adf_test) %>%
+  unnest(adf_test)
+  
+print(adf_results)
+
+```
+
+
+7. Plotting Factors and Check for residuals
+```{r}
+ggplot(ff5_coefficients, aes(x = Stock, y = estimate, fill = term)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Fama-French Five-Factor by Stock",
+       x = "Stock",
+       y = "Coefficient Estimate") +
+  theme_minimal()
+
+#Is it normal to have such a heavy weight with market risk free rate?
+
+
+# Extract residuals along with correct date mapping
+
+residuals_df <- ff5_results %>%
+  select(Stock, residuals) %>%
+  unnest(residuals) %>%
+  group_by(Stock) %>%
+  mutate(Obs_ID = row_number()) %>%  # Create an observation ID
+  left_join(combined_df %>%
+              group_by(Stock) %>%
+              mutate(Obs_ID = row_number()) %>%
+              select(Stock, Date, Obs_ID),
+            by = c("Stock", "Obs_ID")) %>%
+  ungroup()
+
+#unique(residuals_df$Stock)
+
+ggplot(residuals_df, aes(x = Date, y = residuals, color = Stock)) +
+  geom_line(size = 1) +
+  labs(title = "FF5 Model Residuals Over Time",
+       x = "Date",
+       y = "Residuals") +
+  theme_minimal()
+
+ff5_results <- ff5_results %>%
+  unnest(c("bp_p_value","newey_west_se","adf_test"))
+
+results <- ff5_results %>%
+  select(Stock, adj_r2, bp_p_value, adf_test) %>%
+  unnest(cols = c(bp_p_value, adf_test))
+
+print(results)
+
+mean(results$adj_r2)
+
+#
+```
+GC observed Heteroskedasticity, and Other does not have characteristically. FF5 fitted with a mean of 16.3% R^2. Most residuals are not so much of a white noise, and all residuals have a stationary residuals and seasonal and other patterns exist.
+
+Re-comment and analyze the plot and results
+
+9.Fitting GARCH Model
+
+```{r}
+# Extract residuals along with correct date mapping for each stock
+residuals_df <- ff5_results %>%
+  select(Stock, residuals) %>%
+  unnest(residuals) %>%
+  group_by(Stock) %>%
+  mutate(Obs_ID = row_number()) %>%
+  left_join(combined_df %>%
+              group_by(Stock) %>%
+              mutate(Obs_ID = row_number()) %>%
+              select(Stock, Date, Obs_ID),
+            by = c("Stock", "Obs_ID")) %>%
+  ungroup()
+
+garch_results <- list()
+
+unique_stocks <- unique(residuals_df$Stock)
+
+for(stock in unique_stocks) {
+  cat("Fitting GARCH for:", stock, "\n")
+  
+  # Filter residuals for the stock
+  stock_data <- residuals_df %>%
+    filter(Stock == stock) %>%
+    select(Date, residuals)
+  
+  # Convert to time series
+  stock_ts <- ts(stock_data$residuals, frequency = 252)
+  
+  # Define GARCH(1,1) model specification
+  garch_spec <- ugarchspec(variance.model = list(model = "sGARCH",
+                                                 garchOrder = c(1,1)),
+                           mean.model = list(armaOrder = c(0,0), include.mean = TRUE),
+                           distribution.model = "std")  # Student-t distribution
+  
+  # Fit the GARCH model
+  garch_fit <- tryCatch({
+    ugarchfit(spec = garch_spec, data = stock_ts)
+  }, error = function(e) {
+    cat("Error fitting GARCH for:", stock, "\n")
+    return(NULL)
+  })
+  
+  # Store model results
+  garch_results[[stock]] <- garch_fit
+  
+  # Print summary for the stock
+  if (!is.null(garch_fit)) {
+    cat("GARCH Summary for:", stock, "\n")
+    print(garch_fit)
+  }
+}
+
+# Summarize AIC and BIC for each stock
+garch_summary <- lapply(names(garch_results), function(stock) {
+  model <- garch_results[[stock]]
+  # Check if the model is not NULL before accessing its attributes
+  if (!is.null(model)) {
+    return(data.frame(
+      Stock = stock,
+      AIC = infocriteria(model)[1],
+      BIC = infocriteria(model)[2],
+      LogLikelihood = likelihood(model)
+    ))
+  } else {
+    # Return an NA-filled row for stocks with fitting issues
+    return(data.frame(
+      Stock = stock,
+      AIC = NA,
+      BIC = NA,
+      LogLikelihood = NA
+    ))
+  }
+}) %>%
+  bind_rows()
+
+# Display summary of model fit statistics
+print(garch_summary)
+
+residuals_wide <- residuals_df %>%
+  pivot_wider(names_from = Stock, values_from = residuals) %>%
+  arrange(Date)
+
+# Display the reorganized residuals dataset
+print(head(residuals_wide))
+
+
+```
+10. Iterating Version with 3 month forward and relative Plots
+```{r}
+# Pre-define the GARCH(1,1) specification once
+garch_spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+  distribution.model = "std"
+)
+
+# Define a helper function to process one rolling window
+process_window <- function(start_date, window_length, df) {
+  end_date <- start_date + window_length
+  window_data <- df %>% filter(Date >= start_date, Date <= end_date)
+  
+  # Fit the FF5 model by stock and extract coefficients and residuals,
+  # then fit a GARCH model on the residuals to obtain the new sigma.
+  ff5_results <- window_data %>% 
+    group_by(Stock) %>% 
+    nest() %>% 
+    mutate(
+      model = map(data, ~ lm(Excess_Return ~ Mkt.RF + SMB + HML + RMW + CMA, data = .x)),
+      tidy_coef = map(model, broom::tidy),
+      adj_r2 = map_dbl(model, ~ summary(.x)$adj.r.squared),
+      residuals = map(model, residuals),
+      new_sigma = map_dbl(residuals, ~ {
+        resid_ts <- ts(.x, frequency = 252)  # ~252 trading days per year
+        fit <- tryCatch(
+          ugarchfit(garch_spec, data = resid_ts, solver = "hybrid"),
+          error = function(e) NULL
+        )
+        if (!is.null(fit)) tail(sigma(fit), 1) else NA_real_
+      }),
+      SE = sqrt((sum(residual)^2)/new_sigma)
+    ) %>% 
+    ungroup() %>% 
+    select(Stock, tidy_coef, adj_r2, new_sigma)
+  
+  # Unnest the tidy coefficients and attach window information
+  ff5_results %>% 
+    unnest(tidy_coef) %>% 
+    mutate(window_start = start_date, window_end = end_date
+           )
+}
+
+# Define the rolling window parameters
+window_length <- years(2)
+overall_start <- min(combined_df$Date)
+overall_end <- max(combined_df$Date)
+window_starts <- seq.Date(from = overall_start, to = overall_end - window_length, by = "quarter")
+
+# Process each window and combine the results into one data frame
+ff5_coefficients_rolling <- map_dfr(window_starts, process_window, window_length = window_length, df = combined_df)
+
+# View the combined rolling coefficients (which now include new_sigma from GARCH)
+print(ff5_coefficients_rolling)
+```
+```{r}
+ff5_coef_df <- ff5_coefficients_rolling %>%                             # Expand the coefficients list-column
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%  # Filter to only the five factors
+  select(Stock, Factor = term, Estimate = estimate, Estimate_Sigma = std.error, New_sigma = new_sigma)
+
+ff5_coef_df <- ff5_coef_df %>%
+  mutate(
+    t_statistic = Estimate / Estimate_Sigma,     # Assume Zero Mean
+    p_value = 2 * (1 - pnorm(abs(t_statistic))), # Two-sided p-value
+    t_statistic_adj = Estimate / New_sigma,     # Assume Zero Mean
+    p_value_adj = 2 * (1 - pnorm(abs(t_statistic_adj)))  # Two-sided p-value
+  )
+
+print(ff5_coef_df)
+
+
+```
+
+```{r}
+
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock))
+
+heat_df <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock = as.character(Stock),          # Ensure Stock is character
+    window_start = as.Date(window_start), # Make sure window_start is Date
+    # Only keep coefficient estimates that are statistically significant (p < 0.05)
+    heat_value = if_else(p.value < 0.05, estimate, NA_real_)
+  ) %>%
+  # Join the sector mapping so each stock gets its sector
+  left_join(sector_df, by = "Stock") %>%
+  # Create an identifier combining stock and factor
+  mutate(Stock_Factor = paste(Stock, term, sep = "_"),
+         Factor = term) %>%
+  select(window_start, Sector, Stock, Factor, Stock_Factor, heat_value) %>%
+  arrange(Sector, Stock, Factor)
+
+ggplot(heat_df, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+  geom_tile(color = "white") +
+  facet_grid(~ Sector, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                       midpoint = 0, na.value = "grey90") +
+  labs(x = "Stock_Factor", y = "Model Window Start", fill = "Coefficient") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+sectors <- unique(heat_df$Sector)
+
+# Create a list to store each sector's heat map plot
+plot_list <- list()
+
+# Loop over each sector and generate a heat map
+for(s in sectors) {
+  df_sector <- heat_df %>% 
+    filter(Sector == s)
+  
+  p <- ggplot(df_sector, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+    geom_tile(color = "white") +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                         midpoint = 0, na.value = "grey90") +
+    labs(title = paste("Sector:", s),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Coefficient") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  plot_list[[s]] <- p
+}
+
+print(plot_list)
+
+
+```
+Garch fitted Sigma T Test
+
+```{r}
+# Create sector mapping data frame
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock)) %>%
+  mutate(Stock = as.character(Stock))
+
+# Build heat_df from the rolling coefficients
+heat_df <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock = as.character(Stock),          # Ensure Stock is character
+    window_start = as.Date(window_start), # Ensure window_start is Date
+    # Compute the adjusted t-statistic using the GARCH-derived sigma
+    t_statistic_adj = estimate / new_sigma,
+    p_value_adj = 2 * (1 - pnorm(abs(t_statistic_adj))),
+    # Use the FF5 factor parameter (estimate) as the heatmap value only if significant
+    heat_value = if_else(p_value_adj < 0.05, estimate, NA_real_),
+    # Create an identifier combining Stock and factor
+    Stock_Factor = paste(Stock, term, sep = "_"),
+    Factor = term
+  ) %>%
+  # Join sector mapping so each stock gets its Sector
+  left_join(sector_df, by = "Stock") %>%
+  select(window_start, Sector, Stock, Factor, Stock_Factor, heat_value) %>%
+  arrange(Sector, Stock, Factor)
+
+# Overall heat map faceted by Sector
+ggplot(heat_df, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+  geom_tile(color = "white") +
+  facet_grid(~ Sector, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                       midpoint = 0, na.value = "grey90") +
+  labs(title = "Heatmap of FF5 Factor Estimates (Filtered by Adjusted T-Test)",
+       x = "Stock_Factor",
+       y = "Model Window Start",
+       fill = "Estimate") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Generate individual heat maps per sector in a list
+sectors <- unique(heat_df$Sector)
+plot_list <- list()
+
+for (s in sectors) {
+  df_sector <- heat_df %>% filter(Sector == s)
+  
+  p <- ggplot(df_sector, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+    geom_tile(color = "white") +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                         midpoint = 0, na.value = "grey90") +
+    labs(title = paste("Sector:", s),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Estimate") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  plot_list[[s]] <- p
+}
+
+# Display the list of heat maps for each sector
+print(plot_list)
+```
+
+

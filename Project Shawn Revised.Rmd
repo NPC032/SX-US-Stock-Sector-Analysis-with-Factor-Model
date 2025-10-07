@@ -1,0 +1,1051 @@
+---
+title: "Project Shawn Revised"
+author: "Shawn Xiao"
+date: "2025-02-25"
+output:
+  pdf_document: default
+  html_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(ggplot2)
+library(tidyr)
+library(readr)
+library(viridis) # For the viridis color palette
+library(scales)  # For additional color scale options
+library(visdat)  # For missing value
+library(mgcv)
+library(tseries)
+library(xtable)
+library(lmtest)
+library(dplyr)
+library(zoo)
+library(dLagM)
+library(sandwich)
+library(quantmod)
+library(broom) #for easier access to cofficient
+library(forecast) #ARIMA Forecast if needed
+library(lubridate)
+library(naniar)
+library(rugarch)
+library(heatmaply)
+```
+
+Pulling data, data processing
+
+Creating a Selection List for review, find the most gain and loss stock of the day (top 50)
+Create a attribute that determined whether the stock is shortable
+Create a attribute that list out the yearly average of each stock price
+Create a attribute that list out the market cap of the stock
+Create a attribute called direction Base, compared the previous day close price with the open price
+Create a attribute called direction, if the price is higher than previous day, uptrend, if the price is lower, down trend
+
+
+```{r}
+
+
+```
+
+```{r}
+main.path = getwd()
+main.data.path = paste0(main.path,"/277BProjectData")
+sector_map <- list(
+  "Finance" = c("WELL","BRK-A","AON","BAC","BLK","GS"),
+  "Energy Minerals" = c("CVX","COP"),
+  "Electronic Technology" = c("AMD","QCOM","CSCO","AAPL"),
+  "Distribution Services" = c("POOL","CAH","GWW"),
+  "Consumer Services" = c("MCD","DIS","ABNB","SBUX"),
+  "Consumer Non Durables" = c("PG","NKE","EL"),
+  "Consumer Durables" = c("WHR","GM","ROKU"),
+  "Communications" = c("VZ","TMUS","T"),
+  "Commercial Services" = c("SPGI","PYPL","V","CPAY","ADT","BAH")
+  )
+
+all_symbols <- unlist(sector_map)
+
+#downloading additional stock data from yahoo finance
+
+get_stock_data <- function(symbol) {
+  tryCatch({
+    stock_data <- getSymbols(symbol, src = "yahoo", auto.assign = FALSE)
+    stock_df <- data.frame(Date = index(stock_data), coredata(stock_data))
+    colnames(stock_df) = c("Date", "Open", "High", "Low", "Close", "Volume", "Adjusted")
+    stock_df$Stock <- symbol
+    return(stock_df)
+  }, error = function(e) {
+    message(paste("Error downloading data for:", symbol))
+    return(NULL)
+  })
+}
+
+#stock_data_list <- lapply(all_symbols, get_stock_data)
+
+
+#combined_df <- bind_rows(stock_data_list)
+
+#sector assignment
+assign_sector <- function(df, stock_column = "Stock") {
+  df$Sector <- sapply(df[[stock_column]], function(stock) {
+    sector <- names(Filter(function(x) stock %in% x, sector_map))
+    ifelse(length(sector) > 0, sector, "Unknown")  # Assign "Unknown" if not found
+  })
+  return(df)
+}
+
+#assign_sector(combined_df)
+
+#combined_df
+
+#write.csv(combined_df, "Yahoo-2007-05-29")
+```
+
+```{r}
+combined_df <- read.csv("Yahoo-2007-05-29")
+combined_df <- combined_df[,c(2:length(colnames(combined_df)))]
+combined_df$Date = as.Date(combined_df$Date)
+
+combined_df$Stock <- as.factor(combined_df$Stock)
+
+# Grouped visualization of missingness by Stock
+gg_miss_fct(combined_df, fct = Stock) +
+  ggtitle("Missing Data by Stock") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+```
+
+1. Calculate Stock Return, using log return since they are additive across time, etc
+Using Close price
+```{r}
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock))
+stock_prices = data.frame("Date" = combined_df$Date, "Stock" = combined_df$Stock, "Close_price" = combined_df$Close)
+
+stock_returns <- stock_prices %>%
+  group_by(Stock) %>%
+  mutate(Return = log(Close_price / lag(Close_price))) %>%
+  ungroup()
+
+#vis_miss(stock_returns)
+
+combined_df = combined_df %>%
+  group_by(Stock) %>%
+  mutate(Stock_Return = log(Close/ lag(Close))) %>%
+  ungroup()
+
+```
+2. Pulling Risk Free Rate taken from U.S. Treasury Bills (3-Month T-Bill).
+```{r}
+risk.free.rate.path = paste0(main.path,"/DTB3.csv")
+Rate_og = read.csv(risk.free.rate.path)
+rf = data.frame("Date" = as.Date(Rate_og$observation_date),"rf" = Rate_og$DTB3)
+rf$rf=na.locf(rf$rf) #Carry last observation for missing Market Rate
+
+min_date <- min(combined_df$Date)
+max_date <- max(combined_df$Date)
+
+filtered.rf <- rf %>% 
+  filter(Date >= min_date & Date <= max_date)
+```
+
+3. Market Return Rm - using S&P 500 Returns
+
+```{r,include=FALSE}
+
+mkt.data.path = paste0(main.path, "/SP500data.csv")
+mkt.data = read.csv(mkt.data.path)
+
+mkt.data$Price = as.numeric(gsub(",", "", mkt.data$Price))
+mkt.data$Date = mdy(mkt.data$Date)
+
+vis_miss(mkt.data)
+mkt.data$mkt.rf = log(mkt.data$Price/lag(mkt.data$Price))
+
+filtered.mkt.rf<- mkt.data %>% 
+  filter(Date >= min_date & Date <= max_date)
+
+
+```
+
+```{r}
+return_rf_mkrf_data <- merge(stock_returns, filtered.rf, by = "Date")
+return_rf_mkrf_data <- merge(return_rf_mkrf_data, filtered.mkt.rf[,c("Date","mkt.rf")], by = "Date")
+```
+
+
+4. Adding template FF Five factor Model Parameters
+```{r}
+FF5P.path = paste0(main.path, "/FF5MD.csv")
+FF5P = read.csv(FF5P.path)
+
+FF5P$Date = as.Date(ymd(FF5P$Date))
+FF5P$Mkt.RF = FF5P$Mkt.RF/100
+#Merge Stock data with relative parameter
+min_date <- min(combined_df$Date)
+max_date <- max(combined_df$Date)
+
+FF5P = FF5P %>% filter(Date >= min_date & Date <= max_date)
+
+combined_df = merge(combined_df,FF5P, by = "Date")
+
+
+```
+
+5.Model Application
+#Subsituting my own RF and MktRF?
+#Mkt_RF not in pecent
+
+```{r}
+combined_df <- combined_df %>% mutate(Excess_Return = Stock_Return - RF)
+
+#???
+ff5_formula <- Excess_Return ~ Mkt.RF + SMB + HML + RMW + CMA
+
+ff5_results <- combined_df %>%
+  group_by(Stock) %>%
+  do(model = lm(ff5_formula, data = .)) %>%
+  mutate(
+    coefficients = list(tidy(model)),  # Extract coefficients
+    adj_r2 = summary(model)$adj.r.squared,  # Adjusted R^2
+    residuals = list(residuals(model))  # Store residuals
+  )
+
+ff5_results
+
+ff5_coefficients <- ff5_results %>%
+  unnest(coefficients) %>%
+  select(Stock, term, estimate, p.value)
+
+mean(ff5_results$adj_r2)
+```
+Comparison Test
+```{r}
+
+capm_results <- combined_df %>%
+  group_by(Stock) %>%
+  summarise(model = list(lm(Excess_Return ~ Mkt.RF, data = cur_data())),
+            adj_r2 = map_dbl(model, ~ summary(.x)$adj.r.squared))
+
+ff3_results <- combined_df %>%
+  group_by(Stock) %>%
+  summarise(model = list(lm(Excess_Return ~ Mkt.RF + SMB + HML, data = cur_data())),
+            adj_r2 = map_dbl(model, ~ summary(.x)$adj.r.squared))
+
+compare_r2 <- ff5_results %>%
+  select(Stock, adj_r2) %>%
+  rename(FF5_adj_r2 = adj_r2) %>%
+  left_join(capm_results %>% select(Stock, adj_r2) %>% rename(CAPM_adj_r2 = adj_r2), by = "Stock") %>%
+  left_join(ff3_results %>% select(Stock, adj_r2) %>% rename(FF3_adj_r2 = adj_r2), by = "Stock")
+
+print(compare_r2)
+
+# Join the sector mapping to the R^2 comparison data
+compare_r2_sector <- compare_r2 %>%
+  left_join(sector_df, by = "Stock")
+
+# Convert to long format for plotting
+compare_r2_long <- compare_r2_sector %>%
+  pivot_longer(
+    cols = c("FF5_adj_r2", "CAPM_adj_r2", "FF3_adj_r2"),
+    names_to = "Model",
+    values_to = "Adj_R2"
+  )
+
+# Plot: Boxplot of Adjusted R^2 by Sector and Model
+ggplot(compare_r2_long, aes(x = Sector, y = Adj_R2, fill = Model)) +
+  geom_boxplot() +
+  labs(title = "Comparison of Adjusted R^2 by Sector and Model",
+       x = "Sector", y = "Adjusted R^2") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+6.Testing for residuals, heteroskedasticity, stationary
+Breusch-Pagan Test and Newey-West SE
+```{r}
+ff5_results <- ff5_results %>%
+  rowwise() %>%
+  mutate(bp_p_value = list(bptest(model)$p.value)) %>%
+  ungroup()
+
+ff5_results <- ff5_results %>%
+  mutate(
+    newey_west_se = map2(model, bp_p_value, 
+                          ~ ifelse(.y < 0.05, sqrt(diag(NeweyWest(.x))), NA))
+  )
+
+# Extract test results into a readable format
+final_results <- ff5_results %>%
+  select(Stock, adj_r2, bp_p_value, newey_west_se) %>%
+  unnest(cols = c(bp_p_value,newey_west_se))
+
+final_results_sector <- final_results %>%
+  left_join(sector_df, by = "Stock")
+
+# Plot the distribution of Breusch-Pagan p-values by sector
+ggplot(final_results_sector, aes(x = Sector, y = bp_p_value)) +
+  geom_boxplot(outlier.shape = NA, fill = "skyblue") +
+  geom_jitter(width = 0.2, alpha = 0.7, color = "darkblue") +
+  labs(title = "Distribution of Breusch-Pagan p-values by Sector",
+       x = "Sector",
+       y = "Breusch-Pagan p-value") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Print the final results
+print(final_results)
+```
+#Maybe add NW SE as a factor?
+
+ADF Testing
+```{r}
+ff5_results <- ff5_results %>%
+  mutate(adf_test = map(residuals, ~ adf.test(.x)$p.value))
+
+# Check stationarity results
+adf_results <- ff5_results %>%
+  select(Stock, adf_test) %>%
+  unnest(adf_test)
+  
+print(adf_results)
+
+```
+
+
+7. Plotting Factors and Check for residuals
+```{r}
+ggplot(ff5_coefficients, aes(x = Stock, y = estimate, fill = term)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Fama-French Five-Factor by Stock",
+       x = "Stock",
+       y = "Coefficient Estimate") +
+  theme_minimal()
+
+#Is it normal to have such a heavy weight with market risk free rate?
+
+ggplot(ff5_coefficients, aes(x = term, y = estimate, fill = term)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~ Stock, scales = "free_y") +
+  labs(title = "Fama-French Five-Factor by Stock (Faceted)",
+       x = "Factor",
+       y = "Coefficient Estimate") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Extract residuals along with correct date mapping
+
+residuals_df <- ff5_results %>%
+  select(Stock, residuals) %>%
+  unnest(residuals) %>%
+  group_by(Stock) %>%
+  mutate(Obs_ID = row_number()) %>%  # Create an observation ID
+  left_join(combined_df %>%
+              group_by(Stock) %>%
+              mutate(Obs_ID = row_number()) %>%
+              select(Stock, Date, Obs_ID),
+            by = c("Stock", "Obs_ID")) %>%
+  ungroup()
+
+#unique(residuals_df$Stock)
+
+ggplot(residuals_df, aes(x = Date, y = residuals, color = Stock)) +
+  geom_line(size = 1) +
+  labs(title = "FF5 Model Residuals Over Time",
+       x = "Date",
+       y = "Residuals") +
+  theme_minimal()
+
+ff5_results <- ff5_results %>%
+  unnest(c("bp_p_value","newey_west_se","adf_test"))
+
+results <- ff5_results %>%
+  select(Stock, adj_r2, bp_p_value, adf_test) %>%
+  unnest(cols = c(bp_p_value, adf_test))
+
+print(results)
+
+mean(results$adj_r2)
+
+#
+```
+GC observed Heteroskedasticity, and Other does not have characteristically. FF5 fitted with a mean of 16.3% R^2. Most residuals are not so much of a white noise, and all residuals have a stationary residuals and seasonal and other patterns exist.
+
+Re-comment and analyze the plot and results
+
+9.Fitting GARCH Model
+
+```{r}
+# Extract residuals along with correct date mapping for each stock
+residuals_df <- ff5_results %>%
+  select(Stock, residuals) %>%
+  unnest(residuals) %>%
+  group_by(Stock) %>%
+  mutate(Obs_ID = row_number()) %>%
+  left_join(combined_df %>%
+              group_by(Stock) %>%
+              mutate(Obs_ID = row_number()) %>%
+              select(Stock, Date, Obs_ID),
+            by = c("Stock", "Obs_ID")) %>%
+  ungroup()
+
+garch_results <- list()
+
+unique_stocks <- unique(residuals_df$Stock)
+
+for(stock in unique_stocks) {
+  cat("Fitting GARCH for:", stock, "\n")
+  
+  # Filter residuals for the stock
+  stock_data <- residuals_df %>%
+    filter(Stock == stock) %>%
+    select(Date, residuals)
+  
+  # Convert to time series
+  stock_ts <- ts(stock_data$residuals, frequency = 252)
+  
+  # Define GARCH(1,1) model specification
+  garch_spec <- ugarchspec(variance.model = list(model = "sGARCH",
+                                                 garchOrder = c(1,1)),
+                           mean.model = list(armaOrder = c(0,0), include.mean = TRUE),
+                           distribution.model = "std")  # Student-t distribution
+  
+  # Fit the GARCH model
+  garch_fit <- tryCatch({
+    ugarchfit(spec = garch_spec, data = stock_ts)
+  }, error = function(e) {
+    cat("Error fitting GARCH for:", stock, "\n")
+    return(NULL)
+  })
+  
+  # Store model results
+  garch_results[[stock]] <- garch_fit
+  
+  # Print summary for the stock
+  if (!is.null(garch_fit)) {
+    cat("GARCH Summary for:", stock, "\n")
+    print(garch_fit)
+  }
+}
+
+# Summarize AIC and BIC for each stock
+garch_summary <- lapply(names(garch_results), function(stock) {
+  model <- garch_results[[stock]]
+  # Check if the model is not NULL before accessing its attributes
+  if (!is.null(model)) {
+    return(data.frame(
+      Stock = stock,
+      AIC = infocriteria(model)[1],
+      BIC = infocriteria(model)[2],
+      LogLikelihood = likelihood(model)
+    ))
+  } else {
+    # Return an NA-filled row for stocks with fitting issues
+    return(data.frame(
+      Stock = stock,
+      AIC = NA,
+      BIC = NA,
+      LogLikelihood = NA
+    ))
+  }
+}) %>%
+  bind_rows()
+
+# Display summary of model fit statistics
+print(garch_summary)
+
+residuals_wide <- residuals_df %>%
+  pivot_wider(names_from = Stock, values_from = residuals) %>%
+  arrange(Date)
+
+# Display the reorganized residuals dataset
+print(head(residuals_wide))
+
+
+```
+10. Iterating Version with 1 month forward and relative Plots
+
+```{r,include=T}
+# 1) Define the GARCH(1,1) Spec (Student-t distribution)
+garch_spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+  mean.model     = list(armaOrder = c(0,0), include.mean = TRUE),
+  distribution.model = "std"
+)
+
+# 2) Define a helper function to process one rolling window
+process_window <- function(start_date, window_length, df) {
+  end_date <- start_date + window_length
+  
+  # Filter data for the current rolling window
+  window_data <- df %>%
+    filter(Date >= start_date & Date <= end_date)
+  
+  ff5_results <- window_data %>% 
+    group_by(Stock) %>% 
+    nest() %>% 
+    mutate(
+      # Run the regression model for each stock
+      model = map(data, ~ lm(Excess_Return ~ Mkt.RF + SMB + HML + RMW + CMA, data = .x)),
+      tidy_coef = map(model, broom::tidy),
+      adj_r2 = map_dbl(model, ~ summary(.x)$adj.r.squared),
+      # Extract residuals for each stock
+      residuals = map(model, residuals),
+      # Fit a GARCH model on the residuals. Note that we convert the residuals to a time series 
+      # with frequency = 504 (assuming ~252 trading days per year) so that the model returns a vector.
+      new_sigma = map(residuals, ~ {
+        resid_ts <- ts(.x, frequency = 504)
+        fit <- tryCatch(
+          ugarchfit(garch_spec, data = resid_ts, solver = "hybrid"),
+          error = function(e) NULL
+        )
+        if (!is.null(fit)) sigma(fit) else NA_real_
+      }),
+      # Compute SE: first, ensure the residuals vector is aligned with new_sigma by taking its tail.
+      SE = map2_dbl(residuals, new_sigma, function(x, sigma) {
+        if (is.na(sigma[1])) {
+          NA_real_
+        } else {
+          n_sigma <- length(sigma)
+          # Align the residuals with new_sigma by taking the most recent n_sigma observations
+          if (length(x) != n_sigma) {
+            x <- tail(x, n_sigma)
+          }
+          sqrt(sum(x^2 / sigma))
+        }
+      })
+    ) %>% 
+    ungroup() %>% 
+    select(Stock, tidy_coef, adj_r2, new_sigma, SE)
+  
+  # Unnest the tidy coefficients and attach window information
+  ff5_results %>% 
+    unnest(tidy_coef) %>% 
+    mutate(window_start = start_date, window_end = end_date)
+}
+
+# Define the rolling window parameters
+window_length <- years(2)  # lubridate period for 1 year
+overall_start <- min(combined_df$Date)
+overall_end <- max(combined_df$Date)
+window_starts <- seq.Date(from = overall_start, to = overall_end - window_length, by = "month")
+
+# Process each window and combine the results into one data frame
+ff5_coefficients_rolling <- map_dfr(window_starts, process_window, window_length = window_length, df = combined_df)
+
+# Add adjusted t-statistics and p-values (using a degrees of freedom of 243 as before)
+ff5_coefficients_rolling <- ff5_coefficients_rolling %>% 
+  mutate(adj_t_stat = estimate / SE, 
+         adj.p.value = 2 * pt(-abs(adj_t_stat), df = 495))
+
+print(ff5_coefficients_rolling)
+
+# Save and load the results
+save(ff5_coefficients_rolling, file = "ff5_coefficients_rolling")
+load("ff5_coefficients_rolling")
+
+hist(ff5_coefficients_rolling$adj.p.value, breaks = 5, probability = TRUE,
+     main = "Distribution Plot",
+     xlab = "Value",
+     col = "lightblue", border = "black")
+
+
+save(ff5_coefficients_rolling,file="ff5_coefficients_rolling")
+load("ff5_coefficients_rolling")
+```
+
+
+```{r, include=FALSE}
+
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock))
+
+heat_df <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock = as.character(Stock),          # Ensure Stock is character
+    window_start = as.Date(window_start), # Make sure window_start is Date
+    # Only keep coefficient estimates that are statistically significant (p < 0.05)
+    heat_value = if_else(p.value < 0.05, estimate, NA_real_)
+  ) %>%
+  # Join the sector mapping so each stock gets its sector
+  left_join(sector_df, by = "Stock") %>%
+  # Create an identifier combining stock and factor
+  mutate(Stock_Factor = paste(Stock, term, sep = "_"),
+         Factor = term) %>%
+  select(window_start, Sector, Stock, Factor, Stock_Factor, heat_value) %>%
+  arrange(Sector, Stock, Factor)
+
+ggplot(heat_df, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+  geom_tile(color = "white") +
+  facet_grid(~ Sector, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                       midpoint = 0, na.value = "grey90") +
+  labs(x = "Stock_Factor", y = "Model Window Start", fill = "Coefficient") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+sectors <- unique(heat_df$Sector)
+
+# Create a list to store each sector's heat map plot
+plot_list <- list()
+
+# Loop over each sector and generate a heat map
+for(s in sectors) {
+  df_sector <- heat_df %>% 
+    filter(Sector == s)
+  
+  p <- ggplot(df_sector, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+    geom_tile(color = "white") +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                         midpoint = 0, na.value = "grey90") +
+    labs(title = paste("Sector:", s),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Coefficient") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  plot_list[[s]] <- p
+}
+
+print(plot_list)
+
+
+```
+
+```{r,include=FALSE}
+# Create sector mapping data frame
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock)) %>%
+  mutate(Stock = as.character(Stock))
+
+# Build a significance data frame using original p-values:
+# If p.value < 0.05 then the test is "Passed", otherwise "Not Passed"
+heat_df_signif <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock = as.character(Stock),
+    window_start = as.Date(window_start),
+    Signif = if_else(p.value < 0.05, "Passed", "Not Passed"),
+    Stock_Factor = paste(Stock, term, sep = "_")
+  ) %>%
+  left_join(sector_df, by = "Stock") %>%
+  select(window_start, Sector, Stock, term, Stock_Factor, Signif) %>%
+  arrange(Sector, Stock, term)
+
+# Plot significance results with ggplot2:
+ggplot(heat_df_signif, aes(x = Stock_Factor, y = window_start, fill = Signif)) +
+  geom_tile(color = "white") +
+  facet_grid(~ Sector, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = c("Passed" = "green", "Not Passed" = "red")) +
+  labs(title = "Significance Test of FF5 Factor Estimates",
+       x = "Stock_Factor",
+       y = "Model Window Start",
+       fill = "Significance") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+```{r,include = FALSE}
+
+# Create the sector mapping data frame
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock)) %>%
+  mutate(Stock = as.character(Stock))
+
+# Build significance data frame using the GARCH-adjusted t-test
+# with df = n_obs - 9 degrees of freedom.
+heat_df_signif_garch <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock        = as.character(Stock),
+    window_start = as.Date(window_start),
+    garch_p_value = adj.p.value,
+    # 4) Determine significance at p < 0.05
+    Signif = if_else(garch_p_value < 0.05, "Reject", "Fail to Reject"),
+    # Create a combined identifier for each stock-factor pair
+    Stock_Factor = paste(Stock, term, sep = "_")
+  ) %>%
+  left_join(sector_df, by = "Stock") %>%
+  select(window_start, Sector, Stock, term, Stock_Factor, Signif) %>%
+  arrange(Sector, Stock, term)
+
+```
+
+```{r, include= FALSE}
+
+# Ensure 'Factor' is a factor and set the desired order
+heat_df <- heat_df %>%
+  mutate(Factor = factor(Factor, levels = c("Mkt.RF", "SMB", "HML", "RMW", "CMA")),
+         Stock_Factor = paste(Factor, Stock, sep = "_"))
+
+# Plot heatmap with ordered x-axis
+ggplot(heat_df, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+  geom_tile(color = "white") +
+  facet_grid(~ Sector, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                       midpoint = 0, na.value = "grey90") +
+  labs(title = "Heatmap of Factor Coefficients by Stock and Sector",
+       x = "Factor_Stock",
+       y = "Model Window Start",
+       fill = "Coefficient") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+```
+
+
+Additional Plots
+
+```{r}
+# Create sector mapping data frame
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock)) %>%
+  mutate(Stock = as.character(Stock))
+
+# Build a significance data frame using original p-values:
+heat_df_signif <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock = as.character(Stock),
+    window_start = as.Date(window_start),
+    Factor = factor(term, levels = c("Mkt.RF", "SMB", "HML", "RMW", "CMA")),  # Ensure correct order
+    p.value = ifelse(is.na(p.value), 1, p.value),  # Replace NA p-values with 1 (so it fails)
+    Signif = if_else(p.value < 0.05, "Passed", "Not Passed"),
+    Stock_Factor = paste(Stock, term, sep = "_")
+  ) %>%
+  left_join(sector_df, by = "Stock") %>%
+  select(window_start, Sector, Stock, Factor, Stock_Factor, Signif) %>%
+  arrange(Factor, Sector, Stock)
+
+# Generate and display individual plots for each factor
+for (factor_name in levels(heat_df_signif$Factor)) {
+  df_factor <- heat_df_signif %>% filter(Factor == factor_name)
+  
+  p <- ggplot(df_factor, aes(x = Stock_Factor, y = window_start, fill = Signif)) +
+    geom_tile(color = "white") +
+    scale_fill_manual(values = c("Passed" = "green", "Not Passed" = "red")) +
+    labs(title = paste("Significance Test for", factor_name),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Significance") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+  print(p)  # Display each plot individually
+}
+
+summary(ff5_coefficients_rolling$estimate[ff5_coefficients_rolling$term == "RMW"])
+
+table(sector_df$Stock %in% ff5_coefficients_rolling$Stock[ff5_coefficients_rolling$term == "RMW"])
+```
+#There are signifiacnt amount of missiness for RMW which I will explore more in the future study.
+
+```{r}
+
+# Create sector mapping data frame
+sector_df <- tibble::enframe(sector_map, name = "Sector", value = "Stock") %>%
+  unnest(cols = c(Stock)) %>%
+  mutate(Stock = as.character(Stock))
+
+# Prepare data for plotting
+heat_df_signif <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock = as.character(Stock),
+    window_start = as.Date(window_start),
+    Factor = factor(term, levels = c("Mkt.RF", "SMB", "HML", "RMW", "CMA")),  # Ensure correct order
+    Signif = if_else(p.value < 0.05, "Passed", "Not Passed"),
+    Stock_Factor = paste(Stock, term, sep = "_")
+  ) %>%
+  left_join(sector_df, by = "Stock") %>%
+  select(window_start, Sector, Stock, Factor, Stock_Factor, Signif) %>%
+  arrange(Factor, Sector, Stock)
+
+# Generate individual heatmaps for each sector and each factor
+for (sector_name in unique(heat_df_signif$Sector)) {
+  for (factor_name in levels(heat_df_signif$Factor)) {
+    df_sector_factor <- heat_df_signif %>% filter(Sector == sector_name, Factor == factor_name)
+    
+    if (nrow(df_sector_factor) > 0) {  # Ensure data exists for this sector-factor combination
+      p <- ggplot(df_sector_factor, aes(x = Stock_Factor, y = window_start, fill = Signif)) +
+        geom_tile(color = "white") +
+        scale_fill_manual(values = c("Passed" = "green", "Not Passed" = "red")) +
+        labs(title = paste("Significance Test for", factor_name, "in", sector_name),
+             x = "Stock_Factor",
+             y = "Model Window Start",
+             fill = "Significance") +
+        theme_minimal() +
+        theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+      print(p)  # Display each plot separately
+    }
+  }
+}
+
+```
+
+```{r}
+# Define the targeted sectors
+target_sectors <- c("Consumer Durables", "Consumer Non Durables", "Consumer Services")
+
+# Filter only the relevant sectors
+heat_df_signif_filtered <- heat_df_signif %>%
+  filter(Sector %in% target_sectors)
+
+
+# Loop through each factor and plot them in a single window for the selected sectors
+for (factor_name in levels(heat_df_signif_filtered$Factor)) {
+  
+  df_factor <- heat_df_signif_filtered %>% filter(Factor == factor_name)
+
+  # Skip if the dataframe is empty to prevent errors
+  if (nrow(df_factor) == 0) {
+    cat("Skipping", factor_name, "- No Data Available for Selected Sectors\n")
+    next  # Skip to the next factor
+  }
+
+  # Generate heatmap for the factor across the three consumer sectors
+  p <- ggplot(df_factor, aes(x = Stock_Factor, y = window_start, fill = Signif)) +
+    geom_tile(color = "white") +
+    facet_grid(~ Sector, scales = "free_x", space = "free_x") +  # Separate per sector
+    scale_fill_manual(values = c("Passed" = "green", "Not Passed" = "red"), drop = FALSE) + 
+    labs(title = paste("Significance Test for", factor_name, "in Consumer Sectors"),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Significance") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+  print(p)  # Display the plot
+}
+
+```
+#Consumer Market Analysis
+
+```{r}
+# Define the targeted sectors
+target_sectors <- c("Consumer Durables", "Consumer Non Durables", "Consumer Services")
+
+# Filter only the relevant sectors
+heat_df_signif_g <- ff5_coefficients_rolling %>%
+  filter(term %in% c("Mkt.RF", "SMB", "HML", "RMW", "CMA")) %>%
+  mutate(
+    Stock = as.character(Stock),
+    window_start = as.Date(window_start),
+    Factor = factor(term, levels = c("Mkt.RF", "SMB", "HML", "RMW", "CMA")),  # Ensure correct order
+    Signif = if_else(adj.p.value < 0.05, "Passed", "Not Passed"),
+    Stock_Factor = paste(Stock, term, sep = "_")
+  ) %>%
+  left_join(sector_df, by = "Stock") %>%
+  select(window_start, Sector, Stock, Factor, Stock_Factor, Signif) %>%
+  arrange(Factor, Sector, Stock)
+
+heat_df_signif_filtered <- heat_df_signif_g  %>%
+  filter(Sector %in% target_sectors)
+# Loop through each factor and plot them in a single window for the selected sectors
+for (factor_name in levels(heat_df_signif_filtered$Factor)) {
+  
+  df_factor <- heat_df_signif_filtered %>% filter(Factor == factor_name)
+
+  # Skip if the dataframe is empty to prevent errors
+  if (nrow(df_factor) == 0) {
+    cat("Skipping", factor_name, "- No Data Available for Selected Sectors\n")
+    next  # Skip to the next factor
+  }
+
+  # Generate heatmap for the factor across the three consumer sectors
+  p <- ggplot(df_factor, aes(x = Stock_Factor, y = window_start, fill = Signif)) +
+    geom_tile(color = "white") +
+    facet_grid(~ Sector, scales = "free_x", space = "free_x") +  # Separate per sector
+    scale_fill_manual(values = c("Passed" = "green", "Not Passed" = "red"), drop = FALSE) + 
+    labs(title = paste("Significance Test for", factor_name, "in Consumer Sectors"),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Significance") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+  print(p)  # Display the plot
+}
+
+```
+```{r}
+# Define the targeted sectors
+target_sectors <- c("Consumer Durables", "Consumer Non Durables", "Consumer Services")
+
+# Filter only the relevant sectors
+heat_df_signif_filtered <- heat_df_signif %>%
+  filter(Sector %in% target_sectors)
+
+
+# Loop through each factor and plot them in a single window for the selected sectors
+for (factor_name in levels(heat_df_signif_filtered$Factor)) {
+  
+  df_factor <- heat_df_signif_filtered %>% filter(Factor == factor_name)
+
+  # Skip if the dataframe is empty to prevent errors
+  if (nrow(df_factor) == 0) {
+    cat("Skipping", factor_name, "- No Data Available for Selected Sectors\n")
+    next  # Skip to the next factor
+  }
+
+  # Generate heatmap for the factor across the three consumer sectors
+  p <- ggplot(df_factor, aes(x = Stock_Factor, y = window_start, fill = estimate)) +
+  geom_tile(color = "white") +
+  facet_grid(~ Sector, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                       midpoint = 0, na.value = "grey90") +
+    labs(title = paste("Significance Test for", factor_name, "in Consumer Sectors"),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Significance") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+  print(p)  # Display the plot
+}
+
+```
+
+                       
+                       
+                       
+
+```{r}
+# Define the targeted sectors
+target_sectors <- c("Consumer Durables", "Consumer Non Durables", "Consumer Services")
+
+# Filter only the relevant sectors
+heat_df_signif_filtered <- heat_df_signif %>%
+  filter(Sector %in% target_sectors)
+
+
+# Loop through each factor and plot them in a single window for the selected sectors
+for (factor_name in levels(heat_df_signif_filtered$Factor)) {
+  
+  df_factor <- heat_df_signif_filtered %>% filter(Factor == factor_name)
+
+  # Skip if the dataframe is empty to prevent errors
+  if (nrow(df_factor) == 0) {
+    cat("Skipping", factor_name, "- No Data Available for Selected Sectors\n")
+    next  # Skip to the next factor
+  }
+
+  # Generate heatmap for the factor across the three consumer sectors
+  p <- ggplot(df_factor, aes(x = Stock_Factor, y = window_start, fill = Signif)) +
+    geom_tile(color = "white") +
+    facet_grid(~ Sector, scales = "free_x", space = "free_x") +  # Separate per sector
+    scale_fill_manual(values = c("Passed" = "green", "Not Passed" = "red"), drop = FALSE) + 
+    labs(title = paste("Significance Test for", factor_name, "in Consumer Sectors"),
+         x = "Stock_Factor",
+         y = "Model Window Start",
+         fill = "Significance") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+  print(p)  # Display the plot
+}
+
+```
+
+```{r, include = FALSE}
+# Define target sectors
+target_sectors <- c("Consumer Durables", "Consumer Non Durables", "Consumer Services")
+
+# Filter only the relevant sectors
+heat_df_consumer <- heat_df %>%
+  filter(Sector %in% target_sectors)
+
+# Loop through each sector and factor, and generate a separate heatmap
+for (sector_name in target_sectors) {
+  
+  df_sector <- heat_df_consumer %>% filter(Sector == sector_name)
+  
+  for (factor_name in ff5_factors) {
+    
+    df_factor <- df_sector %>% filter(Factor == factor_name)
+    
+    # Skip if the dataframe is empty
+    if (nrow(df_factor) == 0) {
+      cat("Skipping", sector_name, "-", factor_name, "- No Data Available\n")
+      next  
+    }
+
+    # Generate heatmap for the factor in the sector
+    p <- ggplot(df_factor, aes(x = Stock_Factor, y = window_start, fill = estimate)) +
+      geom_tile(color = "white") +
+      scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, na.value = "grey90") +
+      labs(title = paste("Heatmap of", factor_name, "in", sector_name),
+           x = "Stock_Factor",
+           y = "Model Window Start",
+           fill = "Coefficient") +
+      theme_minimal() +
+      theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+    print(p)
+  }
+}
+```
+
+
+```{r}
+# Filter out 'Mkt.RF' to focus on other factors
+heat_df_non_mkt <- heat_df %>%
+  filter(Factor != "Mkt.RF")
+
+# Plot heatmap for non-'Mkt.RF' factors
+ggplot(heat_df_non_mkt, aes(x = Stock_Factor, y = window_start, fill = heat_value)) +
+  geom_tile(color = "white") +
+  facet_grid(~ Sector, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "Green", mid = "Blue", high = "red", 
+                       midpoint = 0, na.value = "grey90") +
+  labs(title = "Heatmap of Non-'Mkt.RF' Factor Coefficients by Stock and Sector",
+       x = "Factor_Stock",
+       y = "Model Window Start",
+       fill = "Coefficient") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6))
+
+```
+
+
+```{r}
+# Ensure 'Factor' is a factor with the desired order
+heat_df <- heat_df %>%
+  mutate(Factor = factor(Factor, levels = c("Mkt.RF", "SMB", "HML", "RMW", "CMA")))
+
+# Plot line graphs for each sector
+ggplot(heat_df, aes(x = window_start, y = heat_value, color = Factor, group = Stock_Factor)) +
+  geom_line(alpha = 0.7) +
+  facet_wrap(~ Sector, scales = "free_y") +
+  scale_color_manual(values = c("Mkt.RF" = "black", "SMB" = "blue", "HML" = "green", "RMW" = "purple", "CMA" = "orange")) +
+  labs(title = "Evolution of Factor Coefficients Over Time by Sector",
+       x = "Model Window Start",
+       y = "Coefficient",
+       color = "Factor") +
+  theme_minimal()
+
+
+
+heat_df_non_mkt <- heat_df %>%
+  filter(Factor != "Mkt.RF")
+
+
+ggplot(heat_df_non_mkt, aes(x = window_start, y = heat_value, color = Factor, group = Stock_Factor)) +
+  geom_line(alpha = 0.7) +
+  facet_wrap(~ Sector, scales = "free_y") +
+  scale_color_manual(values = c("SMB" = "blue", "HML" = "green", "RMW" = "purple", "CMA" = "orange")) +
+  labs(title = "Evolution of Factor Coefficients Over Time by Sector (Excluding Mkt.RF)",
+       x = "Model Window Start",
+       y = "Coefficient",
+       color = "Factor") +
+  theme_minimal()
+
+```
